@@ -1,0 +1,496 @@
+#!/bin/bash
+
+set -u
+set -o pipefail
+
+CONTAINER="MKVToolNix"
+CONTAINER_TV_ROOT="/storage/tv"
+
+# 1 = scan only; do not modify any files
+# 0 = remove chapters after verifying the replacement file
+SCAN_ONLY=0
+
+# Display progress every specified number of episodes.
+PROGRESS_INTERVAL=10
+
+LOG_DIRECTORY="/mnt/user/appdata/MKVToolNix/chapter-removal-logs"
+TIMESTAMP="$(date '+%Y-%m-%d_%H-%M-%S')"
+LOG_FILE="$LOG_DIRECTORY/tv-chapter-scan-$TIMESTAMP.log"
+
+HOST_WORKER="/tmp/mkv_chapter_worker_$$.sh"
+CONTAINER_WORKER="/tmp/mkv_chapter_worker_$$.sh"
+
+mkdir -p "$LOG_DIRECTORY"
+
+cleanup() {
+    EXIT_CODE=$?
+
+    rm -f -- "$HOST_WORKER"
+
+    if docker inspect "$CONTAINER" >/dev/null 2>&1; then
+        docker exec "$CONTAINER" \
+            rm -f "$CONTAINER_WORKER" \
+            >/dev/null 2>&1 || true
+    fi
+
+    echo
+    echo "[INFO] Log saved to:"
+    echo "       $LOG_FILE"
+
+    exit "$EXIT_CODE"
+}
+
+trap cleanup EXIT
+
+# Display output in the User Scripts window and save it to disk.
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+echo "============================================================"
+echo " TV Library Chapter Scanner"
+echo "============================================================"
+echo "Date:            $(date)"
+echo "Host:            $(hostname)"
+echo "Container:       $CONTAINER"
+echo "Container path:  $CONTAINER_TV_ROOT"
+echo "Scan only:       $SCAN_ONLY"
+echo "Progress every:  $PROGRESS_INTERVAL files"
+echo "Log file:        $LOG_FILE"
+echo "============================================================"
+echo
+
+# ---------------------------------------------------------------------
+# Host-side checks
+# ---------------------------------------------------------------------
+
+echo "[STEP 1] Checking Docker..."
+
+if ! command -v docker >/dev/null 2>&1; then
+    echo "[ERROR] Docker is unavailable."
+    exit 1
+fi
+
+if ! docker inspect "$CONTAINER" >/dev/null 2>&1; then
+    echo "[ERROR] Container does not exist: $CONTAINER"
+    exit 1
+fi
+
+CONTAINER_STATE="$(
+    docker inspect \
+        --format='{{.State.Status}}' \
+        "$CONTAINER" 2>/dev/null
+)"
+
+if [[ "$CONTAINER_STATE" != "running" ]]; then
+    echo "[ERROR] Container is not running."
+    echo "        Current state: $CONTAINER_STATE"
+    exit 1
+fi
+
+echo "[OK] Container is running."
+
+echo
+echo "[STEP 2] Checking container tools and paths..."
+
+if ! docker exec "$CONTAINER" test -x /bin/sh; then
+    echo "[ERROR] /bin/sh is unavailable inside the container."
+    exit 1
+fi
+
+if ! docker exec "$CONTAINER" sh -c \
+    'command -v mkvmerge >/dev/null 2>&1'
+then
+    echo "[ERROR] mkvmerge is unavailable inside the container."
+    exit 1
+fi
+
+if ! docker exec "$CONTAINER" test -d "$CONTAINER_TV_ROOT"; then
+    echo "[ERROR] TV path is unavailable inside the container:"
+    echo "        $CONTAINER_TV_ROOT"
+    echo
+    echo "Container mounts:"
+    docker inspect "$CONTAINER" \
+        --format='{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}'
+    exit 1
+fi
+
+echo "[OK] /bin/sh is available."
+echo "[OK] mkvmerge is available."
+echo "[OK] TV library path is available."
+
+echo
+echo "[STEP 3] Counting MKV files..."
+
+DIRECT_COUNT="$(
+    docker exec "$CONTAINER" sh -c '
+        find "$1" \
+            -type f \
+            -iname "*.mkv" \
+            ! -name ".*.nochapter.tmp.mkv" \
+            2>/dev/null |
+        wc -l
+    ' sh "$CONTAINER_TV_ROOT" |
+    tr -d '[:space:]'
+)"
+
+if ! [[ "$DIRECT_COUNT" =~ ^[0-9]+$ ]]; then
+    echo "[ERROR] Invalid MKV count returned: $DIRECT_COUNT"
+    exit 1
+fi
+
+echo "[INFO] MKV files discovered: $DIRECT_COUNT"
+
+if (( DIRECT_COUNT == 0 )); then
+    echo "[ERROR] No MKV files were found under:"
+    echo "        $CONTAINER_TV_ROOT"
+    exit 1
+fi
+
+# ---------------------------------------------------------------------
+# Create BusyBox/Alpine-compatible worker
+# ---------------------------------------------------------------------
+
+echo
+echo "[STEP 4] Creating Alpine-compatible worker..."
+
+cat > "$HOST_WORKER" <<'INNER_SCRIPT'
+#!/bin/sh
+
+set -u
+
+TV_ROOT="${TV_ROOT:?TV_ROOT is required}"
+SCAN_ONLY="${SCAN_ONLY:-1}"
+PROGRESS_INTERVAL="${PROGRESS_INTERVAL:-10}"
+
+TOTAL=0
+NO_CHAPTERS=0
+WITH_CHAPTERS=0
+UPDATED=0
+FAILED=0
+
+START_EPOCH="$(date +%s)"
+FILE_LIST="/tmp/mkv_chapter_file_list_$$.txt"
+
+cleanup_worker() {
+    rm -f "$FILE_LIST"
+}
+
+trap cleanup_worker EXIT HUP INT TERM
+
+echo "[WORKER] Worker started using: $(readlink /bin/sh 2>/dev/null || echo /bin/sh)"
+echo "[WORKER] Library: $TV_ROOT"
+echo "[WORKER] Scan only: $SCAN_ONLY"
+echo
+
+if [ ! -d "$TV_ROOT" ]; then
+    echo "[ERROR] TV directory does not exist: $TV_ROOT"
+    exit 10
+fi
+
+if ! command -v mkvmerge >/dev/null 2>&1; then
+    echo "[ERROR] mkvmerge is unavailable."
+    exit 11
+fi
+
+# Newline-delimited list safely handles spaces, apostrophes and parentheses.
+# Media filenames should not contain literal newline characters.
+if ! find "$TV_ROOT" \
+    -type f \
+    -iname "*.mkv" \
+    ! -name ".*.nochapter.tmp.mkv" \
+    > "$FILE_LIST"
+then
+    echo "[ERROR] Unable to build the MKV file list."
+    exit 12
+fi
+
+FILE_COUNT="$(wc -l < "$FILE_LIST" | tr -d '[:space:]')"
+
+echo "[WORKER] MKV files queued: $FILE_COUNT"
+echo
+
+if [ "$FILE_COUNT" -eq 0 ]; then
+    echo "[ERROR] No MKV files were queued."
+    exit 13
+fi
+
+while IFS= read -r FILE || [ -n "$FILE" ]; do
+    TOTAL=$((TOTAL + 1))
+
+    if [ "$TOTAL" -eq 1 ] ||
+       [ $((TOTAL % PROGRESS_INTERVAL)) -eq 0 ]; then
+
+        NOW_EPOCH="$(date +%s)"
+        ELAPSED=$((NOW_EPOCH - START_EPOCH))
+
+        printf \
+            '[PROGRESS] %d/%d checked | chapters: %d | updated: %d | failed: %d | %dm %ds\n' \
+            "$TOTAL" \
+            "$FILE_COUNT" \
+            "$WITH_CHAPTERS" \
+            "$UPDATED" \
+            "$FAILED" \
+            $((ELAPSED / 60)) \
+            $((ELAPSED % 60))
+    fi
+
+    # -------------------------------------------------------------
+    # Inspect source MKV
+    # -------------------------------------------------------------
+
+    IDENTIFY_JSON="$(mkvmerge -J "$FILE" 2>&1)"
+    IDENTIFY_STATUS=$?
+
+    if [ "$IDENTIFY_STATUS" -ne 0 ]; then
+        echo
+        echo "[ERROR] Could not inspect:"
+        echo "        $FILE"
+        printf '%s\n' "$IDENTIFY_JSON" |
+            tail -15 |
+            sed 's/^/        /'
+
+        FAILED=$((FAILED + 1))
+        continue
+    fi
+
+    CHAPTER_COUNT="$(
+        printf '%s\n' "$IDENTIFY_JSON" |
+            grep -oE '"num_entries":[[:space:]]*[0-9]+' |
+            awk -F: '
+                {
+                    gsub(/[[:space:]]/, "", $2)
+                    total += $2
+                }
+                END {
+                    print total + 0
+                }
+            '
+    )"
+
+    CHAPTER_COUNT="${CHAPTER_COUNT:-0}"
+
+    if [ "$CHAPTER_COUNT" -eq 0 ]; then
+        NO_CHAPTERS=$((NO_CHAPTERS + 1))
+        continue
+    fi
+
+    WITH_CHAPTERS=$((WITH_CHAPTERS + 1))
+
+    echo
+    echo "[FOUND] $CHAPTER_COUNT chapter entries"
+    echo "        $FILE"
+
+    if [ "$SCAN_ONLY" -eq 1 ]; then
+        continue
+    fi
+
+    # -------------------------------------------------------------
+    # Remux to a temporary file
+    # -------------------------------------------------------------
+
+    DIRECTORY="$(dirname "$FILE")"
+    BASENAME="$(basename "$FILE")"
+    TEMP_FILE="$DIRECTORY/.${BASENAME}.nochapter.tmp.mkv"
+
+    rm -f "$TEMP_FILE"
+
+    echo "        Remuxing..."
+
+    REMUX_OUTPUT="$(
+        mkvmerge \
+            --output "$TEMP_FILE" \
+            --no-chapters \
+            "$FILE" 2>&1
+    )"
+    REMUX_STATUS=$?
+
+    if [ "$REMUX_STATUS" -ne 0 ]; then
+        echo "[ERROR] Remux failed:"
+        echo "        $FILE"
+        printf '%s\n' "$REMUX_OUTPUT" |
+            tail -20 |
+            sed 's/^/        /'
+
+        rm -f "$TEMP_FILE"
+        FAILED=$((FAILED + 1))
+        continue
+    fi
+
+    if [ ! -s "$TEMP_FILE" ]; then
+        echo "[ERROR] Temporary output is missing or empty:"
+        echo "        $TEMP_FILE"
+
+        rm -f "$TEMP_FILE"
+        FAILED=$((FAILED + 1))
+        continue
+    fi
+
+    # -------------------------------------------------------------
+    # Verify the temporary MKV
+    # -------------------------------------------------------------
+
+    VERIFY_JSON="$(mkvmerge -J "$TEMP_FILE" 2>&1)"
+    VERIFY_STATUS=$?
+
+    if [ "$VERIFY_STATUS" -ne 0 ]; then
+        echo "[ERROR] Temporary output could not be verified:"
+        echo "        $TEMP_FILE"
+        printf '%s\n' "$VERIFY_JSON" |
+            tail -15 |
+            sed 's/^/        /'
+
+        rm -f "$TEMP_FILE"
+        FAILED=$((FAILED + 1))
+        continue
+    fi
+
+    REMAINING_CHAPTERS="$(
+        printf '%s\n' "$VERIFY_JSON" |
+            grep -oE '"num_entries":[[:space:]]*[0-9]+' |
+            awk -F: '
+                {
+                    gsub(/[[:space:]]/, "", $2)
+                    total += $2
+                }
+                END {
+                    print total + 0
+                }
+            '
+    )"
+
+    REMAINING_CHAPTERS="${REMAINING_CHAPTERS:-0}"
+
+    if [ "$REMAINING_CHAPTERS" -ne 0 ]; then
+        echo "[ERROR] Verification still found $REMAINING_CHAPTERS chapters."
+        echo "        Original file was not changed."
+
+        rm -f "$TEMP_FILE"
+        FAILED=$((FAILED + 1))
+        continue
+    fi
+
+    # -------------------------------------------------------------
+    # Preserve source metadata when supported
+    # -------------------------------------------------------------
+
+    ORIGINAL_MODE="$(stat -c '%a' "$FILE" 2>/dev/null || true)"
+    ORIGINAL_OWNER="$(stat -c '%u:%g' "$FILE" 2>/dev/null || true)"
+
+    if [ -n "$ORIGINAL_MODE" ]; then
+        chmod "$ORIGINAL_MODE" "$TEMP_FILE" 2>/dev/null || true
+    fi
+
+    if [ -n "$ORIGINAL_OWNER" ]; then
+        chown "$ORIGINAL_OWNER" "$TEMP_FILE" 2>/dev/null || true
+    fi
+
+    touch -r "$FILE" "$TEMP_FILE" 2>/dev/null || true
+
+  # -------------------------------------------------------------
+  # Replace source only after successful validation
+  # -------------------------------------------------------------
+
+    if mv -f "$TEMP_FILE" "$FILE"; then
+        echo "[OK]    Chapters removed successfully."
+        UPDATED=$((UPDATED + 1))
+    else
+        echo "[ERROR] Unable to replace the original file:"
+        echo "        $FILE"
+
+        rm -f "$TEMP_FILE"
+        FAILED=$((FAILED + 1))
+    fi
+
+done < "$FILE_LIST"
+
+END_EPOCH="$(date +%s)"
+ELAPSED=$((END_EPOCH - START_EPOCH))
+
+echo
+echo "============================================================"
+echo " Final Summary"
+echo "============================================================"
+printf "MKV files discovered:       %d\n" "$FILE_COUNT"
+printf "MKV files checked:          %d\n" "$TOTAL"
+printf "Already chapter-free:       %d\n" "$NO_CHAPTERS"
+printf "Files containing chapters:  %d\n" "$WITH_CHAPTERS"
+
+if [ "$SCAN_ONLY" -eq 1 ]; then
+    printf "Files modified:             0 — scan-only mode\n"
+else
+    printf "Successfully updated:       %d\n" "$UPDATED"
+fi
+
+printf "Failures:                   %d\n" "$FAILED"
+printf "Elapsed time:               %dm %ds\n" \
+    $((ELAPSED / 60)) \
+    $((ELAPSED % 60))
+echo "============================================================"
+
+if [ "$FAILED" -gt 0 ]; then
+    exit 20
+fi
+
+exit 0
+INNER_SCRIPT
+
+chmod 755 "$HOST_WORKER"
+
+if [[ ! -s "$HOST_WORKER" ]]; then
+    echo "[ERROR] Worker script was not created correctly."
+    exit 1
+fi
+
+echo "[OK] Worker created."
+
+# ---------------------------------------------------------------------
+# Copy and execute worker
+# ---------------------------------------------------------------------
+
+echo
+echo "[STEP 5] Copying worker into container..."
+
+if ! docker cp "$HOST_WORKER" "$CONTAINER:$CONTAINER_WORKER"; then
+    echo "[ERROR] Could not copy the worker into the container."
+    exit 1
+fi
+
+if ! docker exec "$CONTAINER" test -f "$CONTAINER_WORKER"; then
+    echo "[ERROR] Worker is missing inside the container."
+    exit 1
+fi
+
+echo "[OK] Worker copied."
+
+echo
+echo "[STEP 6] Running worker..."
+echo
+
+HOST_START_EPOCH="$(date +%s)"
+
+# Docker exec runs /bin/sh in the existing MKVToolNix container.
+docker exec \
+    -e TV_ROOT="$CONTAINER_TV_ROOT" \
+    -e SCAN_ONLY="$SCAN_ONLY" \
+    -e PROGRESS_INTERVAL="$PROGRESS_INTERVAL" \
+    "$CONTAINER" \
+    /bin/sh "$CONTAINER_WORKER"
+
+WORKER_EXIT_CODE=$?
+
+HOST_END_EPOCH="$(date +%s)"
+HOST_ELAPSED=$((HOST_END_EPOCH - HOST_START_EPOCH))
+
+echo
+echo "[INFO] Worker exit code: $WORKER_EXIT_CODE"
+
+printf "Host-side elapsed time: %dm %ds\n" \
+    $((HOST_ELAPSED / 60)) \
+    $((HOST_ELAPSED % 60))
+
+if (( WORKER_EXIT_CODE != 0 )); then
+    echo "[ERROR] Worker finished with errors."
+    exit "$WORKER_EXIT_CODE"
+fi
+
+echo "[OK] Scan completed successfully."
+exit 0
